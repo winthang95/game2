@@ -1,0 +1,705 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Neon AR Shooter - aiinsight.vn</title>
+    
+    <script src="https://cdn.tailwindcss.com"></script>
+    <script>
+        tailwind.config = {
+            theme: {
+                extend: {
+                    colors: {
+                        neonBlue: '#00f3ff',
+                        neonPink: '#ff00ff',
+                        neonGreen: '#00ff00',
+                        neonGold: '#ffd700',
+                        cyberDark: '#0a0a12',
+                    },
+                    animation: {
+                        'pulse-fast': 'pulse 0.5s cubic-bezier(0.4, 0, 0.6, 1) infinite',
+                        'float-up': 'floatUp 1s ease-out forwards',
+                    },
+                    keyframes: {
+                        floatUp: {
+                            '0%': { transform: 'translateY(0)', opacity: '1' },
+                            '100%': { transform: 'translateY(-50px)', opacity: '0' },
+                        }
+                    }
+                }
+            }
+        }
+    </script>
+
+    <script crossorigin src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+    <script crossorigin src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+    <script src="https://unpkg.com/@babel/standalone/babel.min.js"></script>
+
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+
+    <script src="https://unpkg.com/@mediapipe/hands@0.4.1646424915/hands.js"></script>
+    <script src="https://unpkg.com/@mediapipe/camera_utils/camera_utils.js"></script>
+
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #000; touch-action: none; }
+        #ar-canvas { position: absolute; top: 0; left: 0; z-index: 10; pointer-events: none; }
+        #webcam-video { 
+            position: absolute; top: 0; left: 0; width: 100vw; height: 100vh; 
+            object-fit: cover; z-index: 1; transform: scaleX(-1); /* Mirror for natural feel */
+        }
+        .hud-layer { position: absolute; top: 0; left: 0; width: 100%; height: 100%; z-index: 20; pointer-events: none; }
+        .interactive { pointer-events: auto; }
+        
+        /* CRT Scanline Effect */
+        .scanlines {
+            background: linear-gradient(
+                to bottom,
+                rgba(255,255,255,0),
+                rgba(255,255,255,0) 50%,
+                rgba(0,0,0,0.2) 50%,
+                rgba(0,0,0,0.2)
+            );
+            background-size: 100% 4px;
+            position: absolute; pointer-events: none; z-index: 5;
+            top: 0; left: 0; right: 0; bottom: 0; opacity: 0.3;
+        }
+    </style>
+</head>
+<body>
+
+<div id="root"></div>
+
+<script type="text/babel">
+
+/************************************************************
+ * 1. AUDIO SYSTEM (Synthesized WebAudio)
+ ************************************************************/
+class AudioSys {
+    constructor() {
+        this.ctx = new (window.AudioContext || window.webkitAudioContext)();
+        this.masterGain = this.ctx.createGain();
+        this.masterGain.gain.value = 0.3;
+        this.masterGain.connect(this.ctx.destination);
+    }
+
+    resume() {
+        if (this.ctx.state === 'suspended') this.ctx.resume();
+    }
+
+    playTone(freq, type, duration, vol = 1) {
+        if (!this.ctx) return;
+        const osc = this.ctx.createOscillator();
+        const gain = this.ctx.createGain();
+        osc.type = type;
+        osc.frequency.setValueAtTime(freq, this.ctx.currentTime);
+        gain.gain.setValueAtTime(vol, this.ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.01, this.ctx.currentTime + duration);
+        osc.connect(gain);
+        gain.connect(this.masterGain);
+        osc.start();
+        osc.stop(this.ctx.currentTime + duration);
+    }
+
+    playShoot() {
+        // Laser pew
+        this.playTone(800, 'sawtooth', 0.15, 0.5);
+        this.playTone(1200, 'sine', 0.1, 0.3);
+    }
+
+    playHit() {
+        // Glass shatter / crunch
+        this.playTone(200, 'square', 0.1, 0.8);
+        this.playTone(50, 'sawtooth', 0.2, 0.8);
+    }
+
+    playMysteryHit() {
+        // Powerup sound
+        this.playTone(400, 'sine', 0.4, 0.5);
+        this.playTone(800, 'triangle', 0.4, 0.5);
+        this.playTone(1200, 'square', 0.4, 0.3);
+    }
+
+    playMiss() {
+        this.playTone(150, 'sawtooth', 0.1, 0.3);
+    }
+}
+
+const audioSys = new AudioSys();
+
+/************************************************************
+ * 2. GAME LOGIC & THREE.JS ENGINE
+ ************************************************************/
+// Constants
+const TARGET_COUNT = 4;
+const MYSTERY_CHANCE = 0.15;
+const SMOOTH_NORMAL = 0.25;
+const SMOOTH_FIRING = 0.08;
+const FIRE_THRESHOLD = 0.06; // Distance between thumb tip and index base
+
+// Math Helpers
+const lerp = (start, end, amt) => (1 - amt) * start + amt * end;
+const distance = (p1, p2) => Math.sqrt(Math.pow(p1.x - p2.x, 2) + Math.pow(p1.y - p2.y, 2));
+
+function GameEngine({ setScore, setCombo, setStatus, setFloatingTexts }) {
+    // Refs for persistence
+    const mountRef = React.useRef(null);
+    const videoRef = React.useRef(null);
+    const handsRef = React.useRef(null);
+    const requestRef = React.useRef(null);
+    const sceneRef = React.useRef(null);
+    
+    // Game State Mutable Objects
+    const state = React.useRef({
+        isReady: false,
+        lastHandTime: 0,
+        aimScreen: { x: 0.5, y: 0.5 }, // Smoothed aim 0-1
+        rawAim: { x: 0.5, y: 0.5 },    // Raw aim from MP
+        isFiring: false,
+        wasFiring: false,
+        combo: 0,
+        comboTimer: null,
+        score: 0,
+        targets: [],
+        particles: [],
+        cameraShake: 0
+    });
+
+    React.useEffect(() => {
+        // --- A. THREE.JS SETUP ---
+        const width = window.innerWidth;
+        const height = window.innerHeight;
+
+        const scene = new THREE.Scene();
+        // Setup Camera to match rough phone FOV
+        const camera = new THREE.PerspectiveCamera(75, width / height, 0.1, 100);
+        camera.position.z = 5;
+
+        const renderer = new THREE.WebGLRenderer({ alpha: true, antialias: true });
+        renderer.setSize(width, height);
+        renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2)); // Perf optimization
+        mountRef.current.appendChild(renderer.domElement);
+        renderer.domElement.id = 'ar-canvas';
+
+        // Lighting
+        const ambientLight = new THREE.AmbientLight(0xffffff, 0.5);
+        scene.add(ambientLight);
+        const dirLight = new THREE.DirectionalLight(0xffffff, 1);
+        dirLight.position.set(5, 10, 7);
+        scene.add(dirLight);
+
+        // Crosshair (Simple Ring)
+        const crosshairGeo = new THREE.RingGeometry(0.08, 0.1, 32);
+        const crosshairMat = new THREE.MeshBasicMaterial({ color: 0x00f3ff, transparent: true, opacity: 0.8 });
+        const crosshair = new THREE.Mesh(crosshairGeo, crosshairMat);
+        scene.add(crosshair);
+
+        // Laser Line
+        const laserGeo = new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(0,0,0), new THREE.Vector3(0,0,-10)]);
+        const laserMat = new THREE.LineBasicMaterial({ color: 0xff00ff, linewidth: 2 });
+        const laser = new THREE.Line(laserGeo, laserMat);
+        scene.add(laser);
+
+        sceneRef.current = { scene, camera, renderer, crosshair, laser };
+
+        // --- B. MEDIAPIPE SETUP (CRITICAL: VERSION LOCKED) ---
+        const setupMediaPipe = async () => {
+            try {
+                setStatus("Loading Neural Network...");
+                
+                const hands = new window.Hands({locateFile: (file) => {
+                    return `https://unpkg.com/@mediapipe/hands@0.4.1646424915/${file}`;
+                }});
+
+                hands.setOptions({
+                    maxNumHands: 1,
+                    modelComplexity: 0, // 0 is fastest (Lite), good for mobile
+                    minDetectionConfidence: 0.5,
+                    minTrackingConfidence: 0.5
+                });
+
+                hands.onResults(onHandResults);
+                handsRef.current = hands;
+
+                // Start Camera
+                const cam = new window.Camera(videoRef.current, {
+                    onFrame: async () => {
+                        try {
+                            // Decouple Detection Loop: Only send if enough time passed
+                            // Actually MediaPipe's Camera utils handles requestAnimationFrame internally.
+                            // To decouple, we rely on the fact that `hands.send` is async.
+                            // We will let the camera util drive the input flow.
+                            await hands.send({image: videoRef.current});
+                        } catch (e) {
+                            console.warn("Tracking skipped frame", e);
+                        }
+                    },
+                    width: 640, // Lower res for detection speed
+                    height: 480
+                });
+                cam.start();
+                
+            } catch (err) {
+                console.error("MediaPipe Init Error:", err);
+                setStatus("Init Failed. Refresh.");
+            }
+        };
+
+        // --- C. GESTURE LOGIC ---
+        const onHandResults = (results) => {
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const lm = results.multiHandLandmarks[0];
+                state.current.lastHandTime = Date.now();
+
+                // 1. Calculate Aim (Index Finger Direction)
+                // Index MCP (5) and Index Tip (8)
+                // In MP, x is 0-1 (left-right), y is 0-1 (top-bottom). 
+                // Note: Webcam is mirrored in CSS, MP coordinates need to handle that.
+                
+                // Tip Position
+                const tip = { x: 1 - lm[8].x, y: lm[8].y }; // Flip X because of mirror
+                const mcp = { x: 1 - lm[5].x, y: lm[5].y }; 
+
+                // Basic Aim: Project vector from MCP to Tip
+                const vecX = tip.x - mcp.x;
+                const vecY = tip.y - mcp.y;
+                
+                // Normalize and extend to find "screen intersection" roughly
+                // For simplicity in 2D screen space:
+                // We use the Index Tip as the primary cursor, but influence it by the angle
+                // To minimize jitter, we mainly track the tip but use the vector for the laser visual
+                
+                state.current.rawAim = { x: tip.x, y: tip.y - 0.1 }; // Offset slightly up
+
+                // 2. Calculate Fire Trigger (Thumb Tip to Index Base/MCP)
+                // Thumb Tip (4), Index MCP (5)
+                // Using 3D coordinates (x,y,z) is better for distance
+                const d = Math.sqrt(
+                    Math.pow(lm[4].x - lm[5].x, 2) +
+                    Math.pow(lm[4].y - lm[5].y, 2) + 
+                    Math.pow(lm[4].z - lm[5].z, 2)
+                );
+
+                state.current.isFiring = d < FIRE_THRESHOLD;
+
+                if (!state.current.isReady) {
+                    // Simple calibration: if hand visible for a moment
+                    setStatus("Ready! Aim: Index. Fire: Pinch Thumb.");
+                    state.current.isReady = true;
+                }
+            }
+        };
+
+        // --- D. GAMEPLAY HELPERS ---
+        const spawnTarget = () => {
+            const isMystery = Math.random() < MYSTERY_CHANCE;
+            
+            // Geometry
+            let geo, mat;
+            if (isMystery) {
+                geo = new THREE.IcosahedronGeometry(0.3, 0);
+                mat = new THREE.MeshBasicMaterial({ color: 0xffd700, wireframe: true });
+            } else {
+                geo = new THREE.TorusGeometry(0.2, 0.05, 8, 20);
+                mat = new THREE.MeshBasicMaterial({ color: 0xff00ff, wireframe: true });
+            }
+
+            const mesh = new THREE.Mesh(geo, mat);
+            
+            // Spawn Position: Outside frustum z=0 plane approx
+            // x: -4 to 4, y: -3 to 3
+            const side = Math.floor(Math.random() * 4); 
+            let sx, sy;
+            const spread = 6;
+            if (side === 0) { sx = -spread; sy = (Math.random()-0.5)*spread; } // Left
+            else if (side === 1) { sx = spread; sy = (Math.random()-0.5)*spread; } // Right
+            else if (side === 2) { sx = (Math.random()-0.5)*spread; sy = spread; } // Top
+            else { sx = (Math.random()-0.5)*spread; sy = -spread; } // Bottom
+
+            mesh.position.set(sx, sy, -2 - Math.random() * 5); // Start far back
+            
+            // Data
+            mesh.userData = {
+                active: true,
+                isMystery: isMystery,
+                velocity: new THREE.Vector3(-sx * 0.005, -sy * 0.005, 0.02 + Math.random()*0.02), // Drift center
+                noiseOffset: Math.random() * 100
+            };
+
+            scene.add(mesh);
+            state.current.targets.push(mesh);
+        };
+
+        const createExplosion = (pos, isMystery) => {
+            const count = isMystery ? 20 : 8;
+            const color = isMystery ? 0xffd700 : 0x00f3ff;
+            
+            for(let i=0; i<count; i++) {
+                const pGeo = new THREE.BoxGeometry(0.05, 0.05, 0.05);
+                const pMat = new THREE.MeshBasicMaterial({ color: color });
+                const p = new THREE.Mesh(pGeo, pMat);
+                p.position.copy(pos);
+                
+                // Explosion velocity
+                p.userData = {
+                    vel: new THREE.Vector3(
+                        (Math.random()-0.5)*0.2,
+                        (Math.random()-0.5)*0.2,
+                        (Math.random()-0.5)*0.2
+                    ),
+                    life: 1.0
+                };
+                
+                scene.add(p);
+                state.current.particles.push(p);
+            }
+        };
+
+        const addFloatingText = (text, type) => {
+            const id = Date.now() + Math.random();
+            setFloatingTexts(prev => [...prev, { id, text, type }]);
+            // Auto cleanup in React logic done via animation end usually, 
+            // but for safety remove from state after 1s
+            setTimeout(() => {
+                setFloatingTexts(prev => prev.filter(item => item.id !== id));
+            }, 1000);
+        };
+
+        // --- E. MAIN RENDER LOOP (60FPS) ---
+        const animate = () => {
+            requestRef.current = requestAnimationFrame(animate);
+
+            // 1. Aim Smoothing (Adaptive Damping)
+            // Use alpha 0.08 if firing (recoil control), 0.25 normal
+            const alpha = state.current.isFiring ? SMOOTH_FIRING : SMOOTH_NORMAL;
+            
+            state.current.aimScreen.x = lerp(state.current.aimScreen.x, state.current.rawAim.x, alpha);
+            state.current.aimScreen.y = lerp(state.current.aimScreen.y, state.current.rawAim.y, alpha);
+
+            // Convert Screen (0-1) to World (at z=0 for cursor)
+            // ThreeJS screen mapping: (x*2-1, -(y*2-1))
+            const vector = new THREE.Vector3(
+                (state.current.aimScreen.x * 2) - 1,
+                -(state.current.aimScreen.y * 2) + 1,
+                0.5
+            );
+            vector.unproject(camera);
+            const dir = vector.sub(camera.position).normalize();
+            const distance = -camera.position.z / dir.z; // Intersection with Z=0 plane
+            const targetPos = camera.position.clone().add(dir.multiplyScalar(distance));
+
+            // Magnetic Aim Assist
+            // Find closest target to aim point
+            let closestDist = 1.0; // Magnet radius
+            let magnetPos = null;
+            
+            state.current.targets.forEach(t => {
+                if(!t.userData.active) return;
+                const d = t.position.distanceTo(targetPos);
+                if (d < closestDist) {
+                    closestDist = d;
+                    magnetPos = t.position.clone();
+                }
+            });
+
+            // Apply Magnet
+            if (magnetPos) {
+                targetPos.lerp(magnetPos, 0.2); // Snap 20% towards target
+            }
+
+            // Update Crosshair
+            crosshair.position.copy(targetPos);
+            
+            // Update Laser (Origin roughly bottom right simulates hand, or just below camera)
+            // Let's attach laser start to a fixed point relative to camera to simulate "holding"
+            const handOrigin = new THREE.Vector3(0.5, -0.5, 4); // Simulated hand pos
+            laser.geometry.setFromPoints([handOrigin, targetPos]);
+
+
+            // 2. Shooting Logic
+            if (state.current.isFiring && !state.current.wasFiring && state.current.isReady) {
+                // FIRE EVENT
+                state.current.wasFiring = true;
+                audioSys.playShoot();
+                
+                // Recoil / Shake
+                state.current.cameraShake = 0.2;
+
+                // Hit Detection
+                let hitFound = false;
+                const hitThreshold = 0.5; // Hitbox radius
+
+                // Iterate backwards to allow removal
+                for (let i = state.current.targets.length - 1; i >= 0; i--) {
+                    const t = state.current.targets[i];
+                    if (t.position.distanceTo(targetPos) < hitThreshold) {
+                        // HIT!
+                        hitFound = true;
+                        t.userData.active = false;
+                        scene.remove(t);
+                        state.current.targets.splice(i, 1);
+                        
+                        // Effects
+                        createExplosion(t.position, t.userData.isMystery);
+                        
+                        // Score
+                        const points = t.userData.isMystery ? 500 : 100;
+                        state.current.score += points;
+                        setScore(state.current.score);
+                        
+                        // Combo
+                        state.current.combo++;
+                        setCombo(state.current.combo);
+                        clearTimeout(state.current.comboTimer);
+                        state.current.comboTimer = setTimeout(() => {
+                            state.current.combo = 0;
+                            setCombo(0);
+                        }, 1500);
+
+                        // Audio & Text
+                        if(t.userData.isMystery) {
+                            audioSys.playMysteryHit();
+                            addFloatingText("+500", "mystery");
+                            state.current.cameraShake = 0.5;
+                        } else {
+                            audioSys.playHit();
+                            addFloatingText("HIT", "hit");
+                        }
+                        
+                        break; // Only hit one at a time
+                    }
+                }
+
+                if (!hitFound) {
+                    audioSys.playMiss();
+                    addFloatingText("MISS", "miss");
+                    state.current.combo = 0;
+                    setCombo(0);
+                }
+            } else if (!state.current.isFiring) {
+                state.current.wasFiring = false;
+            }
+
+            // 3. Enemy Management
+            // Spawn if needed
+            while (state.current.targets.length < TARGET_COUNT && state.current.isReady) {
+                spawnTarget();
+            }
+
+            // Move Enemies
+            const time = Date.now() * 0.001;
+            state.current.targets.forEach(t => {
+                // Lateral Noise
+                const noise = Math.sin(time * 2 + t.userData.noiseOffset) * 0.02;
+                
+                if (t.userData.isMystery) {
+                    // Zig Zag
+                    t.position.add(t.userData.velocity.clone().multiplyScalar(2));
+                    t.position.x += Math.cos(time * 10) * 0.1;
+                    t.rotation.x += 0.1;
+                    t.rotation.y += 0.1;
+                } else {
+                    t.position.add(t.userData.velocity);
+                    t.position.x += noise;
+                    t.rotation.z += 0.05;
+                }
+
+                // Despawn if too close or far off screen
+                if (t.position.z > 4 || Math.abs(t.position.x) > 10) {
+                    scene.remove(t);
+                    t.userData.active = false;
+                }
+            });
+            // Cleanup inactive
+            state.current.targets = state.current.targets.filter(t => t.userData.active);
+
+            // 4. Particle Physics
+            for (let i = state.current.particles.length - 1; i >= 0; i--) {
+                const p = state.current.particles[i];
+                p.position.add(p.userData.vel);
+                p.userData.life -= 0.05;
+                p.scale.setScalar(p.userData.life);
+                if (p.userData.life <= 0) {
+                    scene.remove(p);
+                    state.current.particles.splice(i, 1);
+                }
+            }
+
+            // 5. Camera Shake
+            if (state.current.cameraShake > 0) {
+                camera.position.x = (Math.random() - 0.5) * state.current.cameraShake;
+                camera.position.y = (Math.random() - 0.5) * state.current.cameraShake;
+                state.current.cameraShake *= 0.9; // decay
+                if (state.current.cameraShake < 0.01) state.current.cameraShake = 0;
+            } else {
+                camera.position.set(0,0,5);
+            }
+
+            renderer.render(scene, camera);
+        };
+
+        // Start
+        setupMediaPipe();
+        animate();
+
+        // Cleanup
+        return () => {
+            cancelAnimationFrame(requestRef.current);
+            mountRef.current.removeChild(renderer.domElement);
+            // clean up objects...
+        };
+
+    }, []);
+
+    return (
+        <>
+            <div ref={mountRef} />
+            <video 
+                ref={videoRef} 
+                id="webcam-video" 
+                playsInline 
+                muted // Muted required for autoplay
+                style={{display: 'block'}} // Ensure it renders
+            />
+        </>
+    );
+}
+
+/************************************************************
+ * 3. REACT UI COMPONENTS
+ ************************************************************/
+
+function LoadingOverlay({ status }) {
+    return (
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-black z-50 transition-opacity duration-1000"
+             style={{ opacity: status.includes("Ready") ? 0 : 1, pointerEvents: status.includes("Ready") ? 'none' : 'auto' }}>
+            <div className="text-neonBlue text-4xl font-bold tracking-widest animate-pulse-fast mb-4">NEON PROTOCOL</div>
+            <div className="text-neonPink text-xl font-mono">{status}</div>
+            <div className="mt-8 w-64 h-2 bg-gray-800 rounded">
+                <div className="h-full bg-neonGreen animate-pulse w-full rounded"></div>
+            </div>
+            <div className="text-xs text-gray-500 mt-4 max-w-md text-center">
+                Requires Camera Access. Run in Chrome/Safari.<br/>
+                Please allow permissions when prompted.
+            </div>
+        </div>
+    );
+}
+
+function HUD({ score, combo, status, floatingTexts }) {
+    return (
+        <div className="hud-layer p-4 flex flex-col justify-between font-mono select-none">
+            {/* Top Bar */}
+            <div className="flex justify-between items-start">
+                <div>
+                    <div className="text-neonBlue text-sm opacity-70">SCORE</div>
+                    <div className="text-white text-4xl font-bold drop-shadow-[0_0_10px_rgba(0,243,255,0.8)]">
+                        {score.toString().padStart(6, '0')}
+                    </div>
+                </div>
+                <div className="text-right">
+                    <div className="text-neonPink text-sm opacity-70">COMBO</div>
+                    <div className={`text-4xl font-bold transition-transform duration-100 ${combo > 1 ? 'scale-125 text-neonGold' : 'text-gray-500'}`}>
+                        x{combo}
+                    </div>
+                </div>
+            </div>
+
+            {/* Center Reticle Area (Floating Texts) */}
+            <div className="absolute inset-0 flex items-center justify-center pointer-events-none">
+                {floatingTexts.map(ft => (
+                    <div key={ft.id} 
+                         className={`absolute text-2xl font-bold animate-float-up ${
+                             ft.type === 'miss' ? 'text-red-500' : 
+                             ft.type === 'mystery' ? 'text-neonGold text-4xl' : 'text-neonGreen'
+                         }`}
+                         style={{ 
+                             left: '50%', 
+                             top: '40%', 
+                             transform: 'translateX(-50%)',
+                             textShadow: '0 0 10px currentColor'
+                        }}>
+                        {ft.text}
+                    </div>
+                ))}
+            </div>
+
+            {/* Bottom Status */}
+            <div className="text-center relative">
+                <div className={`inline-block px-4 py-1 rounded border ${status.includes("Ready") ? 'border-neonGreen text-neonGreen' : 'border-red-500 text-red-500'} bg-black/50 backdrop-blur`}>
+                    {status}
+                </div>
+                
+                {/* Branding */}
+                <div className="mt-4 pointer-events-auto">
+                    <a href="https://aiinsight.vn" target="_blank" className="text-gray-500 text-xs hover:text-neonBlue transition-colors no-underline tracking-widest opacity-60 hover:opacity-100">
+                        aiinsight.vn
+                    </a>
+                </div>
+            </div>
+        </div>
+    );
+}
+
+function App() {
+    const [score, setScore] = React.useState(0);
+    const [combo, setCombo] = React.useState(0);
+    const [status, setStatus] = React.useState("Initializing...");
+    const [floatingTexts, setFloatingTexts] = React.useState([]);
+    const [started, setStarted] = React.useState(false);
+
+    const handleStart = () => {
+        audioSys.resume();
+        setStarted(true);
+    };
+
+    return (
+        <div className="w-full h-full relative overflow-hidden bg-black font-mono">
+            {!started && (
+                <div className="absolute inset-0 z-[100] bg-black/90 flex flex-col items-center justify-center interactive">
+                    <h1 className="text-neonBlue text-5xl font-bold mb-4 tracking-tighter drop-shadow-lg">NEON HANDS AR</h1>
+                    <p className="text-white mb-8 text-center max-w-md leading-relaxed">
+                        <span className="text-neonPink">GESTURE CONTROLS:</span><br/>
+                        1. Point <span className="text-neonGreen">Index Finger</span> to Aim.<br/>
+                        2. <span className="text-neonGold">Pinch Thumb</span> to Fire.<br/>
+                    </p>
+                    <button 
+                        onClick={handleStart}
+                        className="px-8 py-3 border-2 border-neonBlue text-neonBlue hover:bg-neonBlue hover:text-black font-bold text-xl transition-all shadow-[0_0_20px_rgba(0,243,255,0.4)]"
+                    >
+                        START SYSTEM
+                    </button>
+                    <div className="mt-4 text-gray-500 text-sm">Enable Camera access when prompted.</div>
+                </div>
+            )}
+
+            <div className="scanlines"></div>
+            
+            {started && (
+                <>
+                    <GameEngine 
+                        setScore={setScore} 
+                        setCombo={setCombo} 
+                        setStatus={setStatus}
+                        setFloatingTexts={setFloatingTexts}
+                    />
+                    <HUD 
+                        score={score} 
+                        combo={combo} 
+                        status={status}
+                        floatingTexts={floatingTexts}
+                    />
+                    <LoadingOverlay status={status} />
+                </>
+            )}
+        </div>
+    );
+}
+
+const root = ReactDOM.createRoot(document.getElementById('root'));
+root.render(<App />);
+
+</script>
+
+</body>
+</html>
